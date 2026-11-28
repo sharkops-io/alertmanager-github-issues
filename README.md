@@ -21,6 +21,14 @@ alert group**, and closes it when the group resolves.
 | `resolved` | yes | comments, rewrites the body, closes it as completed |
 | `resolved` | no | nothing |
 
+Open issues are found by the marker at the start of the body, among **all** open
+issues in the repository, not only labelled ones: GitHub can attach a new issue's
+labels several seconds after creating it, and a label-filtered search in that
+window would miss it and open a second issue. If two open issues for one group
+exist anyway (for example after Alertmanager retried a slow request), the next
+`firing` notification keeps the oldest and closes the newer one as a duplicate,
+and `resolved` closes every open issue of the group.
+
 The title is the group's `alertname` plus its other group labels, for example
 `KubePodCrashLooping (namespace=web)`. It does not change while the group fires.
 
@@ -71,7 +79,7 @@ upper case with dashes as underscores. A flag on the command line wins.
 |---|---|---|
 | `-repo` | (required) | `owner/name` the issues go to |
 | `-listen` | `:8080` | listen address |
-| `-label` | `alert` | label on every issue; open issues are found by it |
+| `-label` | `alert` | label on every issue (open issues are found by their body marker, not this label) |
 | `-label-from` | `severity` | comma-separated alert label names copied onto the issue |
 | `-assignees` | | comma-separated GitHub logins assigned to each new issue, so GitHub notifies them; each needs access to the repository |
 | `-bearer-token-file` | | if set, `POST /webhook` requires `Authorization: Bearer <file contents>` |

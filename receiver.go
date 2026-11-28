@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -90,14 +91,14 @@ func (r *Receiver) Handle(ctx context.Context, m *Message) error {
 	defer r.mu.Unlock()
 
 	id := groupID(m)
-	existing, err := r.find(ctx, id)
+	matches, err := r.find(ctx, id)
 	if err != nil {
 		return err
 	}
 	switch m.Status {
 	case "firing":
 		b := body(m, id)
-		if existing == nil {
+		if len(matches) == 0 {
 			n, err := r.gh.CreateIssue(ctx, title(m), b, r.labels(m), r.assignees)
 			if err != nil {
 				return err
@@ -106,37 +107,68 @@ func (r *Receiver) Handle(ctx context.Context, m *Message) error {
 			r.log.Info("opened issue", "issue", n, "group", title(m))
 			return nil
 		}
-		if existing.Body == b {
+		// The oldest issue is the group's issue. Any newer one is a duplicate
+		// left by an earlier race (see find) and is closed pointing at it.
+		keep := matches[0]
+		for _, dup := range matches[1:] {
+			if err := r.closeDuplicate(ctx, dup, keep, m); err != nil {
+				return err
+			}
+		}
+		if keep.Body == b {
 			return nil
 		}
-		if err := r.gh.UpdateIssue(ctx, existing.Number, map[string]any{"body": b}); err != nil {
+		if err := r.gh.UpdateIssue(ctx, keep.Number, map[string]any{"body": b}); err != nil {
 			return err
 		}
 		r.updated.Add(1)
 		return nil
 	case "resolved":
-		if existing == nil {
-			return nil
-		}
+		// Every open issue for the group is closed, so a duplicate can never
+		// outlive the incident.
 		msg := fmt.Sprintf("Resolved: every alert in this group resolved (notified %s).", r.now().UTC().Format(time.RFC3339))
-		if err := r.gh.Comment(ctx, existing.Number, msg); err != nil {
-			return err
+		for _, is := range matches {
+			if err := r.gh.Comment(ctx, is.Number, msg); err != nil {
+				return err
+			}
+			if err := r.gh.UpdateIssue(ctx, is.Number, map[string]any{
+				"body": body(m, id), "state": "closed", "state_reason": "completed",
+			}); err != nil {
+				return err
+			}
+			r.closed.Add(1)
+			r.log.Info("closed issue", "issue", is.Number, "group", title(m))
 		}
-		if err := r.gh.UpdateIssue(ctx, existing.Number, map[string]any{
-			"body": body(m, id), "state": "closed", "state_reason": "completed",
-		}); err != nil {
-			return err
-		}
-		r.closed.Add(1)
-		r.log.Info("closed issue", "issue", existing.Number, "group", title(m))
 		return nil
 	default:
 		return fmt.Errorf("unknown status %q", m.Status)
 	}
 }
 
-func (r *Receiver) find(ctx context.Context, id string) (*Issue, error) {
-	open, err := r.gh.OpenIssues(ctx, r.label)
+func (r *Receiver) closeDuplicate(ctx context.Context, dup, keep Issue, m *Message) error {
+	if err := r.gh.Comment(ctx, dup.Number, fmt.Sprintf("Duplicate of #%d: a second issue for the same alert group.", keep.Number)); err != nil {
+		return err
+	}
+	if err := r.gh.UpdateIssue(ctx, dup.Number, map[string]any{"state": "closed", "state_reason": "not_planned"}); err != nil {
+		return err
+	}
+	r.closed.Add(1)
+	r.log.Info("closed duplicate issue", "issue", dup.Number, "keep", keep.Number, "group", title(m))
+	return nil
+}
+
+// find returns the open issues for group id, oldest first. Normally there is
+// one; there can be two if a notification was retried while GitHub was slow.
+//
+// It lists ALL open issues, not only those carrying r.label: GitHub can apply
+// a new issue's labels seconds after the create call returns, and a
+// label-filtered listing in that window misses the issue, so the next
+// notification opens a second one. Seen in practice: two issues 19 s apart for
+// one group, the labels on both landing 3 s after the second was created, and
+// the resolve then closed only one of them. The body marker, not the label, is
+// the identity.
+func (r *Receiver) find(ctx context.Context, id string) ([]Issue, error) {
+	open, err := r.gh.OpenIssues(ctx, "")
 	if err != nil {
 		return nil, err
 	}
@@ -144,12 +176,14 @@ func (r *Receiver) find(ctx context.Context, id string) (*Issue, error) {
 	// could be alert text quoting another group's marker, which would
 	// redirect this group's updates and closure to that group's issue.
 	mk := marker(id) + "\n"
+	var out []Issue
 	for i := range open {
 		if strings.HasPrefix(open[i].Body, mk) {
-			return &open[i], nil
+			out = append(out, open[i])
 		}
 	}
-	return nil, nil
+	sort.Slice(out, func(a, b int) bool { return out[a].Number < out[b].Number })
+	return out, nil
 }
 
 func (r *Receiver) labels(m *Message) []string {
