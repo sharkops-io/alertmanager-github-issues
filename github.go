@@ -152,7 +152,8 @@ type GitHub struct {
 	client *http.Client
 }
 
-// OpenIssues lists every open issue carrying label, following pagination
+// OpenIssues lists every open issue carrying label (every open issue when
+// label is empty), following pagination
 // to the end: a single page silently stops at 100.
 func (g *GitHub) OpenIssues(ctx context.Context, label string) ([]Issue, error) {
 	tok, err := g.tokens.Token(ctx)
@@ -160,7 +161,10 @@ func (g *GitHub) OpenIssues(ctx context.Context, label string) ([]Issue, error) 
 		return nil, err
 	}
 	var all []Issue
-	u := fmt.Sprintf("%s/repos/%s/%s/issues?state=open&per_page=100&labels=%s", g.apiURL, g.owner, g.repo, url.QueryEscape(label))
+	u := fmt.Sprintf("%s/repos/%s/%s/issues?state=open&per_page=100", g.apiURL, g.owner, g.repo)
+	if label != "" {
+		u += "&labels=" + url.QueryEscape(label)
+	}
 	for u != "" {
 		var page []Issue
 		h, err := doJSON(ctx, g.client, http.MethodGet, u, "token "+tok, nil, &page)

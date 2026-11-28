@@ -63,7 +63,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		label := r.URL.Query().Get("labels")
 		var open []map[string]any
 		for _, is := range f.issues {
-			if is.State == "open" && contains(is.Labels, label) {
+			if is.State == "open" && (label == "" || contains(is.Labels, label)) {
 				open = append(open, map[string]any{"number": is.Number, "title": is.Title, "body": is.Body})
 			}
 		}
@@ -417,5 +417,72 @@ func TestAssigneesOnNewIssue(t *testing.T) {
 	post(t, r, msg("firing", alert("firing", "db-0")))
 	if got := f.issues[0].Assignees; len(got) != 2 || got[0] != "octocat" || got[1] != "hubot" {
 		t.Errorf("assignees = %v", got)
+	}
+}
+
+// GitHub can attach a new issue's labels seconds after the create call
+// returns. An issue for the group that is open but not yet labelled must still
+// be found, or the next notification opens a duplicate (seen in production:
+// two issues 19 s apart, the resolve closed only one).
+func TestUnlabelledIssueStillFound(t *testing.T) {
+	f, _, r := setup(t)
+	post(t, r, msg("firing", alert("firing", "db-0")))
+	f.issues[0].Labels = nil // labels not applied yet
+
+	post(t, r, msg("firing", alert("firing", "db-0"), alert("firing", "db-1")))
+	if len(f.issues) != 1 {
+		t.Fatalf("duplicate created: %d issues", len(f.issues))
+	}
+	post(t, r, msg("resolved", alert("resolved", "db-0"), alert("resolved", "db-1")))
+	if f.issues[0].State != "closed" {
+		t.Fatal("unlabelled issue not closed on resolve")
+	}
+}
+
+// If a duplicate exists anyway, resolve closes every open issue of the group.
+func TestResolveClosesEveryIssueOfTheGroup(t *testing.T) {
+	f, _, r := setup(t)
+	post(t, r, msg("firing", alert("firing", "db-0")))
+	dup := *f.issues[0]
+	dup.Number = 2
+	f.issues = append(f.issues, &dup)
+
+	post(t, r, msg("resolved", alert("resolved", "db-0")))
+	for _, is := range f.issues {
+		if is.State != "closed" || is.Reason != "completed" {
+			t.Errorf("issue %d: %s/%s", is.Number, is.State, is.Reason)
+		}
+	}
+	if r.closed.Load() != 2 {
+		t.Errorf("closed counter = %d", r.closed.Load())
+	}
+}
+
+// A firing notification that finds two issues keeps the oldest, updates it,
+// and closes the newer one as a duplicate pointing at it.
+func TestFiringClosesNewerDuplicate(t *testing.T) {
+	f, _, r := setup(t)
+	f.issues = append(f.issues, &fakeIssue{Number: 1, Body: "other", State: "open", Labels: []string{"alert"}})
+	post(t, r, msg("firing", alert("firing", "db-0")))
+	dup := *f.issues[1]
+	dup.Number = 3
+	f.issues = append(f.issues, &dup)
+
+	post(t, r, msg("firing", alert("firing", "db-0"), alert("firing", "db-1")))
+	keep, gone := f.issues[1], f.issues[2]
+	if keep.State != "open" || !strings.Contains(keep.Body, "db-1") {
+		t.Errorf("oldest issue: state %s, updated %v", keep.State, strings.Contains(keep.Body, "db-1"))
+	}
+	if gone.State != "closed" || gone.Reason != "not_planned" {
+		t.Errorf("duplicate: %s/%s", gone.State, gone.Reason)
+	}
+	if len(f.comments[3]) != 1 || !strings.Contains(f.comments[3][0], "Duplicate of #2") {
+		t.Errorf("duplicate comments = %v", f.comments[3])
+	}
+	if f.issues[0].State != "open" {
+		t.Error("another group's issue was touched")
+	}
+	if len(f.issues) != 3 {
+		t.Errorf("created another issue: %d", len(f.issues))
 	}
 }
