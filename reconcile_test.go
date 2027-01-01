@@ -136,27 +136,44 @@ func TestReconcileComparesTheReceiver(t *testing.T) {
 	}
 }
 
-func TestReconcileTrustsNoBadAnswer(t *testing.T) {
-	f, am, _, later := reconcileSetup(t, watchdog)
-	mustRound(t, later(0))
-
-	am.status = http.StatusServiceUnavailable
-	if later(time.Hour) == nil {
-		t.Fatal("an error answer was accepted")
-	}
-	am.status, am.groups = 0, nil
-	if err := later(time.Hour); !errors.Is(err, errNoAlerts) {
-		t.Fatalf("empty answer: %v", err)
-	}
-	if f.issues[0].State != "open" {
-		t.Fatal("closed on a bad answer")
-	}
-	// An Alertmanager that lost everything fills up again over the next
-	// minutes, so the grace starts over after it.
-	am.groups = []map[string]any{watchdog}
-	mustRound(t, later(time.Minute))
-	if f.issues[0].State != "open" {
-		t.Fatal("the time Alertmanager was empty was counted")
+// A round that could not compare closes nothing and starts the grace over,
+// whatever failed: Alertmanager, its memory, or GitHub.
+func TestReconcileFailedRound(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fail, recover func(*fakeGitHub, *fakeAlertmanager)
+		want          error
+	}{
+		"alertmanager error": {
+			fail:    func(_ *fakeGitHub, am *fakeAlertmanager) { am.status = http.StatusServiceUnavailable },
+			recover: func(_ *fakeGitHub, am *fakeAlertmanager) { am.status = 0 },
+		},
+		"alertmanager empty": {
+			fail:    func(_ *fakeGitHub, am *fakeAlertmanager) { am.groups = nil },
+			recover: func(_ *fakeGitHub, am *fakeAlertmanager) { am.groups = []map[string]any{watchdog} },
+			want:    errNoAlerts,
+		},
+		"github error": {
+			fail:    func(f *fakeGitHub, _ *fakeAlertmanager) { f.failNext = true },
+			recover: func(*fakeGitHub, *fakeAlertmanager) {},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, am, _, later := reconcileSetup(t, watchdog)
+			mustRound(t, later(0))
+			tc.fail(f, am)
+			if err := later(time.Hour); err == nil || (tc.want != nil && !errors.Is(err, tc.want)) {
+				t.Fatalf("err = %v", err)
+			}
+			tc.recover(f, am)
+			mustRound(t, later(time.Minute))
+			if f.issues[0].State != "open" {
+				t.Fatal("closed without a full grace after the failed round")
+			}
+			mustRound(t, later(15*time.Minute))
+			if f.issues[0].State != "closed" {
+				t.Fatal("not closed after a full grace")
+			}
+		})
 	}
 }
 

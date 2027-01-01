@@ -60,7 +60,7 @@ inhibited alerts are still listed, so they keep their issue open.
 - **An empty answer is never taken as "all clear".** An Alertmanager that just
   restarted, or that Prometheus cannot reach, looks the same. Reconciling
   therefore needs one alert that always fires, such as the usual `Watchdog`, and
-  counts a failure otherwise.
+  counts a failure otherwise. After any failed round the wait starts over.
 - **One Alertmanager per repository.** A group another Alertmanager opened an
   issue for is missing here, so its issue would be closed.
 - The API does not return the group key, so each issue carries a second marker

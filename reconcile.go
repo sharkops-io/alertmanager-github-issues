@@ -74,8 +74,8 @@ type reconciler struct {
 	am *Alertmanager
 	// after is how long a group must be missing before its issue is closed.
 	after time.Duration
-	// missing is when each open issue's group was first found missing. It is
-	// lost on a restart, which only delays a close by another `after`.
+	// missing is when each open issue's group was first found missing, in
+	// rounds that all succeeded since. It is lost on a restart, which only delays a close by another `after`.
 	missing map[int]time.Time
 }
 
@@ -88,12 +88,16 @@ func (r *Receiver) Reconcile(ctx context.Context, rec *reconciler) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	// A round that could not compare starts every grace over: the group may
+	// have fired again while nobody looked.
+	missing := rec.missing
+	rec.missing = nil
+
 	groups, err := rec.am.Groups(ctx)
 	if err != nil {
 		return err
 	}
 	if len(groups) == 0 {
-		clear(rec.missing)
 		return errNoAlerts
 	}
 	listed := make(map[string]bool, len(groups))
@@ -112,7 +116,7 @@ func (r *Receiver) Reconcile(ctx context.Context, rec *reconciler) error {
 		if m == nil || listed[m[1]] {
 			continue
 		}
-		since, seen := rec.missing[is.Number]
+		since, seen := missing[is.Number]
 		if !seen {
 			since = now
 		}
