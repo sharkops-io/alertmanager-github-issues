@@ -19,7 +19,10 @@ alert group**, and closes it when the group resolves.
 | `firing` | yes, same alerts | nothing |
 | `firing` | yes, alerts changed | rewrites the issue body |
 | `resolved` | yes | comments, rewrites the body, closes it as completed |
-| `resolved` | no | nothing |
+| `resolved` | no | logs a warning and counts it |
+
+Every notification is one log line with its status, group and the number of open
+issues it matched, so an issue that stays open can be explained later.
 
 Open issues are found by the marker at the start of the body, among **all** open
 issues in the repository, not only labelled ones: GitHub can attach a new issue's
@@ -38,6 +41,34 @@ group's common labels.
 
 If someone closes an issue by hand while its group is still firing, the next
 notification for that group (a repeat, or a change to its alerts) opens a new one.
+
+## When the resolve never arrives
+
+Some resolved notifications are never sent, and the issue would stay open for
+good. Alertmanager drops one when the alert was inhibited at the moment it
+resolved, and has nothing to send when it restarts between the alert ending and
+the group's next flush.
+
+With `-alertmanager-url` set, the receiver also asks Alertmanager every
+`-reconcile-interval` which alert groups it holds (`GET /api/v2/alerts/groups`).
+An issue whose group has been missing in every answer for `-reconcile-after` is
+closed as completed, with a comment saying no resolve closed it. Silenced and
+inhibited alerts are still listed, so they keep their issue open.
+
+- **Keep `-reconcile-after` above your longest `group_interval`**, or issues are
+  closed before their resolve is due.
+- **An empty answer is never taken as "all clear".** An Alertmanager that just
+  restarted, or that Prometheus cannot reach, looks the same. Reconciling
+  therefore needs one alert that always fires, such as the usual `Watchdog`, and
+  counts a failure otherwise. After any failed round the wait starts over.
+- **One Alertmanager per repository.** A group another Alertmanager opened an
+  issue for is missing here, so its issue would be closed.
+- The API does not return the group key, so each issue carries a second marker
+  with a hash of the receiver and the group labels. Issues opened by a version
+  before this one get it with their next `firing` notification and are left alone
+  until then.
+- Renaming the receiver or changing `group_by` makes new groups. The issues of the
+  old ones are then closed this way.
 
 ## Alert text is untrusted
 
@@ -83,6 +114,9 @@ upper case with dashes as underscores. A flag on the command line wins.
 | `-label-from` | `severity` | comma-separated alert label names copied onto the issue |
 | `-assignees` | | comma-separated GitHub logins assigned to each new issue, so GitHub notifies them; each needs access to the repository |
 | `-bearer-token-file` | | if set, `POST /webhook` requires `Authorization: Bearer <file contents>` |
+| `-alertmanager-url` | | if set, closes issues whose group Alertmanager no longer lists, for example `http://alertmanager:9093` ([why](#when-the-resolve-never-arrives)) |
+| `-reconcile-interval` | `5m` | how often to ask |
+| `-reconcile-after` | `15m` | how long a group must be missing before its issue is closed |
 | `-api-url` | `https://api.github.com` | for GitHub Enterprise Server, `https://HOST/api/v3` |
 | `-github-timeout` | `20s` | per GitHub API request |
 | `-log-json` | `true` | JSON logs to stderr; `false` for text |
@@ -93,7 +127,7 @@ upper case with dashes as underscores. A flag on the command line wins.
 |---|---|
 | `POST /webhook` | Alertmanager webhook, payload version 4 |
 | `GET /healthz` | `ok`; does not call GitHub |
-| `GET /metrics` | `alertmanager_github_issues_total{action="opened\|updated\|closed"}`, `alertmanager_github_issues_failures_total` |
+| `GET /metrics` | `alertmanager_github_issues_total{action="opened\|updated\|closed\|reconciled"}`, `alertmanager_github_issues_failures_total`, `alertmanager_github_issues_resolve_unmatched_total`, and with `-alertmanager-url` also `alertmanager_github_issues_reconcile_failures_total` and `alertmanager_github_issues_reconcile_last_success_timestamp_seconds` |
 
 When GitHub fails, the receiver answers `502`, so Alertmanager retries and counts
 the failure in `alertmanager_notifications_failed_total{integration="webhook"}`.

@@ -59,6 +59,23 @@ func marker(id string) string {
 	return "<!-- alertmanager-group: " + id + " -->"
 }
 
+// labelsID identifies a group by receiver and group labels, all that
+// Alertmanager's API says about one (it leaves the group key out). Two routes
+// to one receiver can hold groups with the same labels; they share this ID, so
+// an issue is only taken as over when neither is left.
+func labelsID(receiver string, groupLabels map[string]string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%q", receiver)
+	for _, k := range sortedKeys(groupLabels) {
+		fmt.Fprintf(h, ",%q=%q", k, groupLabels[k])
+	}
+	return hex.EncodeToString(h.Sum(nil))[:20]
+}
+
+func labelsMarker(id string) string {
+	return "<!-- alertmanager-labels: " + id + " -->"
+}
+
 // title is built from the group labels only, so it does not change while
 // the group fires and does not carry annotation text.
 func title(m *Message) string {
@@ -100,7 +117,7 @@ func body(m *Message, id string) string {
 			resolved++
 		}
 	}
-	b.WriteString(marker(id) + "\n\n")
+	b.WriteString(marker(id) + "\n" + labelsMarker(labelsID(m.Receiver, m.GroupLabels)) + "\n\n")
 	fmt.Fprintf(&b, "**Status:** %s, %d firing, %d resolved", m.Status, firing, resolved)
 	if m.TruncatedAlerts > 0 {
 		fmt.Fprintf(&b, ", %d more not sent by Alertmanager", m.TruncatedAlerts)
