@@ -41,6 +41,11 @@ type Receiver struct {
 	mu sync.Mutex
 
 	opened, closed, updated, failed atomic.Int64
+	// resolves that matched no open issue, and the reconcile's own counts.
+	unmatched, reconciled, reconcileFailed atomic.Int64
+	// Unix time of the last reconcile that got an answer; 0 before the first.
+	reconciledAt atomic.Int64
+	reconciles   bool // whether -alertmanager-url is set, so the metrics exist
 }
 
 const maxPayload = 4 << 20
@@ -95,6 +100,10 @@ func (r *Receiver) Handle(ctx context.Context, m *Message) error {
 	if err != nil {
 		return err
 	}
+	// One line for every notification. Without it, an issue left open cannot be
+	// told apart: was the resolve never sent, or sent and matched to nothing?
+	r.log.Info("notification", "status", m.Status, "group", title(m), "group_id", id,
+		"receiver", m.Receiver, "alerts", len(m.Alerts), "matched_issues", len(matches))
 	switch m.Status {
 	case "firing":
 		b := body(m, id)
@@ -124,16 +133,18 @@ func (r *Receiver) Handle(ctx context.Context, m *Message) error {
 		r.updated.Add(1)
 		return nil
 	case "resolved":
+		if len(matches) == 0 {
+			// Normal when somebody closed the issue by hand. Otherwise an
+			// issue is open that this resolve should have closed.
+			r.unmatched.Add(1)
+			r.log.Warn("resolved notification matched no open issue", "group", title(m), "group_id", id)
+			return nil
+		}
 		// Every open issue for the group is closed, so a duplicate can never
 		// outlive the incident.
 		msg := fmt.Sprintf("Resolved: every alert in this group resolved (notified %s).", r.now().UTC().Format(time.RFC3339))
 		for _, is := range matches {
-			if err := r.gh.Comment(ctx, is.Number, msg); err != nil {
-				return err
-			}
-			if err := r.gh.UpdateIssue(ctx, is.Number, map[string]any{
-				"body": body(m, id), "state": "closed", "state_reason": "completed",
-			}); err != nil {
+			if err := r.closeIssue(ctx, is.Number, msg, map[string]any{"body": body(m, id), "state_reason": "completed"}); err != nil {
 				return err
 			}
 			r.closed.Add(1)
@@ -145,11 +156,18 @@ func (r *Receiver) Handle(ctx context.Context, m *Message) error {
 	}
 }
 
-func (r *Receiver) closeDuplicate(ctx context.Context, dup, keep Issue, m *Message) error {
-	if err := r.gh.Comment(ctx, dup.Number, fmt.Sprintf("Duplicate of #%d: a second issue for the same alert group.", keep.Number)); err != nil {
+// closeIssue says why on the issue, then closes it with fields.
+func (r *Receiver) closeIssue(ctx context.Context, number int, comment string, fields map[string]any) error {
+	if err := r.gh.Comment(ctx, number, comment); err != nil {
 		return err
 	}
-	if err := r.gh.UpdateIssue(ctx, dup.Number, map[string]any{"state": "closed", "state_reason": "not_planned"}); err != nil {
+	fields["state"] = "closed"
+	return r.gh.UpdateIssue(ctx, number, fields)
+}
+
+func (r *Receiver) closeDuplicate(ctx context.Context, dup, keep Issue, m *Message) error {
+	msg := fmt.Sprintf("Duplicate of #%d: a second issue for the same alert group.", keep.Number)
+	if err := r.closeIssue(ctx, dup.Number, msg, map[string]any{"state_reason": "not_planned"}); err != nil {
 		return err
 	}
 	r.closed.Add(1)
@@ -178,7 +196,7 @@ func (r *Receiver) find(ctx context.Context, id string) ([]Issue, error) {
 	mk := marker(id) + "\n"
 	var out []Issue
 	for i := range open {
-		if strings.HasPrefix(open[i].Body, mk) {
+		if strings.HasPrefix(normalize(open[i].Body), mk) {
 			out = append(out, open[i])
 		}
 	}
@@ -207,7 +225,20 @@ func (r *Receiver) metrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(w, "alertmanager_github_issues_total{action=\"opened\"} %d\n", r.opened.Load())
 	fmt.Fprintf(w, "alertmanager_github_issues_total{action=\"updated\"} %d\n", r.updated.Load())
 	fmt.Fprintf(w, "alertmanager_github_issues_total{action=\"closed\"} %d\n", r.closed.Load())
+	fmt.Fprintf(w, "alertmanager_github_issues_total{action=\"reconciled\"} %d\n", r.reconciled.Load())
+	fmt.Fprintln(w, "# HELP alertmanager_github_issues_resolve_unmatched_total Resolved notifications that matched no open issue.")
+	fmt.Fprintln(w, "# TYPE alertmanager_github_issues_resolve_unmatched_total counter")
+	fmt.Fprintf(w, "alertmanager_github_issues_resolve_unmatched_total %d\n", r.unmatched.Load())
 	fmt.Fprintln(w, "# HELP alertmanager_github_issues_failures_total Notifications that could not be applied.")
 	fmt.Fprintln(w, "# TYPE alertmanager_github_issues_failures_total counter")
 	fmt.Fprintf(w, "alertmanager_github_issues_failures_total %d\n", r.failed.Load())
+	if !r.reconciles {
+		return
+	}
+	fmt.Fprintln(w, "# HELP alertmanager_github_issues_reconcile_failures_total Reconcile rounds that got no usable answer.")
+	fmt.Fprintln(w, "# TYPE alertmanager_github_issues_reconcile_failures_total counter")
+	fmt.Fprintf(w, "alertmanager_github_issues_reconcile_failures_total %d\n", r.reconcileFailed.Load())
+	fmt.Fprintln(w, "# HELP alertmanager_github_issues_reconcile_last_success_timestamp_seconds When the last reconcile round finished, 0 before the first.")
+	fmt.Fprintln(w, "# TYPE alertmanager_github_issues_reconcile_last_success_timestamp_seconds gauge")
+	fmt.Fprintf(w, "alertmanager_github_issues_reconcile_last_success_timestamp_seconds %d\n", r.reconciledAt.Load())
 }

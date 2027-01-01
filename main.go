@@ -47,9 +47,19 @@ func run(args []string) error {
 		keyFile     = fs.String("private-key-file", env("private-key-file", ""), "GitHub App private key (PEM)")
 		tokenFile   = fs.String("token-file", env("token-file", ""), "file holding a token, instead of a GitHub App")
 		bearerFile  = fs.String("bearer-token-file", env("bearer-token-file", ""), "if set, the webhook requires Authorization: Bearer <contents of this file>")
+		amURL       = fs.String("alertmanager-url", env("alertmanager-url", ""), "Alertmanager base URL; if set, issues whose group it no longer lists are closed")
+		recInterval = fs.Duration("reconcile-interval", 5*time.Minute, "how often to compare the open issues with Alertmanager")
+		recAfter    = fs.Duration("reconcile-after", 15*time.Minute, "how long a group must be missing before its issue is closed; keep it above group_interval")
 		logJSON     = fs.Bool("log-json", env("log-json", "true") == "true", "log as JSON")
 		httpTimeout = fs.Duration("github-timeout", 20*time.Second, "timeout for each GitHub API request")
 	)
+	for _, name := range []string{"reconcile-interval", "reconcile-after", "github-timeout"} {
+		if v := env(name, ""); v != "" {
+			if err := fs.Set(name, v); err != nil {
+				return fmt.Errorf("environment value for -%s: %w", name, err)
+			}
+		}
+	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -103,6 +113,15 @@ func run(args []string) error {
 		r.bearer = func() (string, error) { return fileToken{path: *bearerFile}.Token(context.Background()) }
 	}
 
+	var rec *reconciler
+	if *amURL != "" {
+		if *recInterval <= 0 || *recAfter < *recInterval {
+			return errors.New("-reconcile-interval must be positive and no longer than -reconcile-after")
+		}
+		r.reconciles = true
+		rec = &reconciler{am: &Alertmanager{url: strings.TrimRight(*amURL, "/"), client: client}, after: *recAfter}
+	}
+
 	mux := http.NewServeMux()
 	mux.Handle("POST /webhook", r)
 	mux.HandleFunc("GET /metrics", r.metrics)
@@ -111,6 +130,9 @@ func run(args []string) error {
 	srv := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if rec != nil {
+		go r.runReconcile(ctx, rec, *recInterval, 2*time.Minute)
+	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	log.Info("listening", "addr", *addr, "repo", *repo)
